@@ -1,0 +1,12 @@
+{
+  "name": "akapen",
+  "version": "1.0.0",
+  "description": "日本語のAIっぽさをローカルONNXモデル（setsuna-lab/akapen）で0〜100点採点し、意味を保ったまま人間らしい日本語へ推敲するスキル。",
+  "author": {
+    "name": "Setsuna Lab",
+    "url": "https://setsuna-lab.com"
+  },
+  "homepage": "https://akapen.setsuna-lab.com",
+  "repository": "https://github.com/setsuna-lab/akapen",
+  "license": "MIT"
+}

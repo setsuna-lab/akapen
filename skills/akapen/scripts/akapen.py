@@ -1,0 +1,254 @@
+#!/usr/bin/env python3
+# /// script
+# requires-python = ">=3.10"
+# dependencies = [
+#   "onnxruntime>=1.18.0",
+#   "tokenizers>=0.19.0",
+#   "huggingface_hub>=0.24.0",
+#   "numpy>=1.26.0",
+# ]
+# ///
+"""Setsuna AI赤ペン CLI — 日本語AI判定（0〜100点）・意味の一致率・文体診断。"""
+
+import argparse
+import json
+import math
+import os
+import re
+import sys
+
+import numpy as np
+import onnxruntime as ort
+from huggingface_hub import hf_hub_download
+from tokenizers import Tokenizer
+
+DEFAULT_REPO = "setsuna-lab/akapen"
+MAX_CHUNK = 320
+CLEAR_PT = 80.0
+MIN_LEN = 110
+
+AI_BUCKETS = [
+    ("主題・枠組み", re.compile(r"(?:こと|もの|の|点|習慣|存在|日々|時間)は、|[一-龥]{2}においては?、|においては?、")),
+    ("強調・対比", re.compile(r"単なる(?!.*ということ)[^。、]{1,14}(?:にとどまらず|の枠を超え|の域を超え)|ではなく、|だけでなく、|特筆すべきは?|絶妙なハーモニー|感動体験|必見の一作")),
+    ("硬いつなぎ", re.compile(r"(?:また|さらに|あわせて|一方で|なお|まずは|引き続き)、|[一-龥]{2}(?:し|始め|見直し|徹底し|重ね|活かし|共感し)、")),
+    ("AI口ぐせ", re.compile(r"正直、|思わず少し|思わず|気がします。|のかもしれません。|前の版|次の順|次の段|控えの印|画面の頭|検索の欄|領収の束|案内の紙|次のような|しておきましょう|しておきます|作ってくれます|変更していません|変えていません")),
+    ("定型の結び", re.compile(r"と言えるでしょう|と言えます|ことでしょう|できるでしょう|極めて重要です|重要ですね|重要です|重要な機会となります|大きなきっかけになります|大切な視点|効果的な方法|生産性を左右します|所存です|誠心誠意|抜本的に|変わらぬご愛顧|完成度の高い一杯|かけがえのないパートナー")),
+]
+
+
+def load_artifacts(repo_id: str, model_dir: str | None):
+    if model_dir:
+        model_path = os.path.join(model_dir, "model.onnx")
+        tok_path = os.path.join(model_dir, "tokenizer.json")
+    else:
+        model_path = hf_hub_download(repo_id, "model.onnx")
+        hf_hub_download(repo_id, "model.onnx.data")
+        tok_path = hf_hub_download(repo_id, "tokenizer.json")
+    tok = Tokenizer.from_file(tok_path)
+    so = ort.SessionOptions()
+    so.intra_op_num_threads = min(4, os.cpu_count() or 1)
+    sess = ort.InferenceSession(model_path, so, providers=["CPUExecutionProvider"])
+    return tok, sess
+
+
+def score_text(tok: Tokenizer, sess: ort.InferenceSession, text: str):
+    edge = tok.encode("", add_special_tokens=True).ids
+    pre = edge[:1] if len(edge) >= 2 else []
+    post = edge[1:2] if len(edge) >= 2 else []
+    body = tok.encode(text, add_special_tokens=False).ids
+    step = MAX_CHUNK - len(pre) - len(post)
+    chunks = [body[i : i + step] for i in range(0, max(len(body), 1), step)]
+
+    logits_all = []
+    sems = []
+    weights = []
+    for ch in chunks:
+        inp = np.array([pre + ch + post], dtype=np.int64)
+        outs = sess.run(None, {"input_ids": inp})
+        lo = outs[0][0]
+        s_idx = len(pre)
+        e_idx = len(lo) - len(post) if post else len(lo)
+        logits_all.append(lo[s_idx:e_idx])
+        if len(outs) >= 3:
+            sems.append(outs[2][0].astype(np.float64))
+            weights.append(max(len(ch), 1))
+
+    mean_logit = float(np.concatenate(logits_all).mean()) if logits_all else 0.0
+    pt = 100.0 / (1.0 + math.exp(-mean_logit))
+    sem = None
+    if sems:
+        v = np.average(sems, axis=0, weights=weights)
+        norm = float(np.linalg.norm(v))
+        if norm > 0:
+            sem = v / norm
+    return round(pt, 1), sem
+
+
+def edit_distance(a: str, b: str) -> int:
+    n, m = len(a), len(b)
+    dp = list(range(m + 1))
+    for i in range(1, n + 1):
+        prev = dp[0]
+        dp[0] = i
+        ai = a[i - 1]
+        for j in range(1, m + 1):
+            cur = dp[j]
+            dp[j] = prev if ai == b[j - 1] else 1 + min(prev, dp[j], dp[j - 1])
+            prev = cur
+    return dp[m]
+
+
+def short_quote(s: str) -> str:
+    return f"「{s}」" if len(s) <= 12 else f"「{s[:5]}…{s[-5:]}」"
+
+
+def analyze_style(text: str, pt: float):
+    t = text.strip()
+    n = len(t)
+    ja_len = max(len(re.findall(r"[ぁ-ゖ一-龥ァ-ヺー]", t)), 1)
+    kanji_pct = round(len(re.findall(r"[一-龥]", t)) * 100 / ja_len)
+    commas = t.count("、")
+    ha_comma = len(re.findall(r"は、", t))
+
+    raw_sents = [s.strip() for s in re.split(r"[。！？!?\n]+", t) if len(s.strip()) >= 3]
+    sents = [len(s) for s in raw_sents]
+    cv = 0.6
+    if len(sents) >= 2:
+        mean = sum(sents) / len(sents)
+        sd = math.sqrt(sum((x - mean) ** 2 for x in sents) / len(sents))
+        cv = sd / mean if mean > 0 else 0.0
+    max_s = max(sents) if sents else 1
+    min_s = min(sents) if sents else 1
+    uniform_len = len(sents) >= 3 and cv < 0.22 and (max_s / max(min_s, 1)) < 1.65
+
+    sent_k, stiff_idx = [], 0
+    for idx, s in enumerate(raw_sents, 1):
+        sja = len(re.findall(r"[ぁ-ゖ一-龥ァ-ヺー]", s))
+        if sja >= 15:
+            sp = round(len(re.findall(r"[一-龥]", s)) * 100 / sja)
+            sent_k.append(sp)
+            if not stiff_idx and sja >= 28 and sp >= 38 and len(re.findall(r"[一-龥]{2,}", s)) >= 6:
+                stiff_idx = idx
+    kanji_spike = stiff_idx > 0 and len(sent_k) >= 2 and (max(sent_k) - min(sent_k)) >= 18
+    kanji_high = kanji_pct >= 35 or kanji_spike
+
+    polite, casual = 0, 0
+    for s in raw_sents:
+        if re.search(r"(?:です|ます|でしょう|ですね|ません|でした|ました|ございます|おります|ください|ましょう)$", s):
+            polite += 1
+        elif re.search(r"(?:た|だ|ない|かった|てる|でる|ちゃった|うまい|らしい|かな|よう|つもり|のに|困る|重い|気がする|ぶり|好み|いける)$", s):
+            casual += 1
+    style_mix = polite >= 1 and casual >= 2
+
+    is_clear = pt >= CLEAR_PT
+    comma_strip = is_clear and n >= 115 and commas == 0
+
+    issues = []
+    if style_mix and not is_clear:
+        issues.append("だ調に「です・ます」混在")
+    if uniform_len and not is_clear:
+        issues.append(f"一文の長さが揃いすぎ（{sents}字）")
+
+    has_topic_lex = False
+    for label, rx in AI_BUCKETS:
+        hits = []
+        for m in rx.finditer(t):
+            if m.group(0) not in hits:
+                hits.append(m.group(0))
+        if hits:
+            if label == "主題・枠組み":
+                has_topic_lex = True
+            q = "".join(short_quote(h) for h in hits[:2]) + (f"他{len(hits) - 2}" if len(hits) > 2 else "")
+            issues.append(f"{label} {q}")
+
+    if not has_topic_lex and not is_clear and ha_comma >= 2:
+        issues.append(f"「〜は、」の区切り（{ha_comma}回）")
+    elif not has_topic_lex and not is_clear and commas >= 6 and (commas * 100 / max(n, 1)) >= 3.2:
+        issues.append(f"読点の区切りが多い（{commas}個）")
+
+    claude_no = len(re.findall(r"(?<![こそあど])の[一-龥](?=[はがをでにもとへや、。])", t))
+    if (t.count("の") * 100 / ja_len) >= 6.8 and claude_no >= 3 and not is_clear:
+        issues.append("助詞「の」の連続")
+    if kanji_high and not is_clear:
+        issues.append(f"{stiff_idx}文目だけ漢語が硬い" if kanji_spike and kanji_pct < 35 else f"漢字が多く硬め（{kanji_pct}%）")
+    if comma_strip:
+        issues.append("読点が0個（不自然）")
+
+    return {
+        "chars": n,
+        "sentences": len(sents),
+        "sentence_lengths": sents,
+        "commas": commas,
+        "ha_commas": ha_comma,
+        "kanji_pct": kanji_pct,
+        "issues": issues,
+        "short_warning": n < MIN_LEN,
+    }
+
+
+def read_input(text_arg: str | None, file_arg: str | None) -> str:
+    if text_arg is not None:
+        return text_arg.strip()
+    if file_arg is not None:
+        return open(file_arg, encoding="utf-8").read().strip()
+    return sys.stdin.read().strip()
+
+
+def main():
+    ap = argparse.ArgumentParser(description="Setsuna AI赤ペン CLI")
+    ap.add_argument("--text", help="採点する文章")
+    ap.add_argument("--file", help="採点するテキストファイル")
+    ap.add_argument("--orig-text", help="比較元の文章（意味一致率・変更率を算出）")
+    ap.add_argument("--orig", help="比較元のテキストファイル")
+    ap.add_argument("--repo", default=DEFAULT_REPO, help="Hugging Face モデル ID")
+    ap.add_argument("--model-dir", help="ローカルのモデルディレクトリを直接指定")
+    ap.add_argument("--json", action="store_true", help="JSON形式で出力")
+    args = ap.parse_args()
+
+    text = read_input(args.text, args.file)
+    if not text:
+        print("エラー: 採点する文章が空です。", file=sys.stderr)
+        sys.exit(1)
+
+    tok, sess = load_artifacts(args.repo, args.model_dir)
+    pt, sem = score_text(tok, sess, text)
+    style = analyze_style(text, pt)
+
+    result = {
+        "score": pt,
+        "cleared": pt >= CLEAR_PT and style["chars"] >= MIN_LEN and not (style["chars"] >= 115 and style["commas"] == 0),
+        **style,
+    }
+
+    if args.orig_text is not None or args.orig is not None:
+        orig_text = read_input(args.orig_text, args.orig)
+        orig_pt, orig_sem = score_text(tok, sess, orig_text)
+        sim = round(float(np.dot(orig_sem, sem)) * 100) if (orig_sem is not None and sem is not None) else None
+        dist = edit_distance(orig_text, text)
+        edit_pct = round(100 * dist / max(len(orig_text), 1))
+        result["orig_score"] = orig_pt
+        result["delta"] = round(pt - orig_pt, 1)
+        result["semantic_similarity"] = sim
+        result["edit_ratio"] = edit_pct
+        if sim is not None and sim < 50:
+            result["cleared"] = False
+
+    if args.json:
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+    else:
+        status = "クリア（人間寄り）" if result["cleared"] else ("人間寄り" if pt >= CLEAR_PT else "AI寄り")
+        print(f"スコア: {pt}点 [{status}]（{style['chars']}字・{style['sentences']}文・読点{style['commas']}個・漢字{style['kanji_pct']}%）")
+        if "orig_score" in result:
+            print(f"比較: {result['orig_score']}点 → {pt}点（{result['delta']:+.1f}点） / 意味の一致: {result['semantic_similarity']}% / 変更率: {result['edit_ratio']}%")
+        if style["short_warning"]:
+            print("注意: 110字未満のため点数が安定しないことがあります。")
+        if style["issues"]:
+            print("検出されたAIのくせ:")
+            for it in style["issues"]:
+                print(f"  - {it}")
+        else:
+            print("検出されたAIのくせ: なし")
+
+
+if __name__ == "__main__":
+    main()
