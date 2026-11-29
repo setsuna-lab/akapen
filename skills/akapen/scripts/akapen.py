@@ -8,7 +8,7 @@
 #   "numpy>=1.26.0",
 # ]
 # ///
-"""Setsuna AI赤ペン CLI — 日本語AI判定（0〜100点）・意味の一致率・文体診断。"""
+"""Setsuna AI赤ペン CLI (v1.2.0) — 日本語AI判定（0〜100点）・意味の一致率・チャンク別急所＆文体診断。"""
 
 import argparse
 import json
@@ -28,12 +28,28 @@ CLEAR_PT = 80.0
 MIN_LEN = 110
 
 AI_BUCKETS = [
-    ("主題・枠組み", re.compile(r"(?:こと|もの|の|点|習慣|存在|日々|時間)は、|[一-龥]{2}においては?、|においては?、")),
-    ("強調・対比", re.compile(r"単なる(?!.*ということ)[^。、]{1,14}(?:にとどまらず|の枠を超え|の域を超え)|ではなく、|だけでなく、|特筆すべきは?|絶妙なハーモニー|感動体験|必見の一作")),
+    ("主題・枠組み", re.compile(r"(?:こと|もの|の|点|習慣|存在|日々|時間)は、|というのは、|[一-龥]{2}においては?、|においては?、")),
+    ("強調・対比", re.compile(r"単なる(?!.*ということ)[^。、]{1,14}(?:にとどまらず|の枠を超え|の域を超え)|ではなく、|だけでなく、|である反面、|特筆すべきは?|にほかなりません|を物語っています|正体として浮かび上がる|絶妙なハーモニー|感動体験|必見の一作")),
+    ("案内板・予告", re.compile(r"(?:続く|ここからの|後半の)第\d+章|本稿では[^。]{0,30}(?:解説し|見ていき|たどって)|この記事では[^。]{0,30}解説し|土台になっているのが|特徴が(?:もう)?[0-9０-９一二三四五]+つあり")),
     ("硬いつなぎ", re.compile(r"(?:また|さらに|あわせて|一方で|なお|まずは|引き続き)、|[一-龥]{2}(?:し|始め|見直し|徹底し|重ね|活かし|共感し)、")),
-    ("AI口ぐせ", re.compile(r"正直、|思わず少し|思わず|気がします。|のかもしれません。|前の版|次の順|次の段|控えの印|画面の頭|検索の欄|領収の束|案内の紙|次のような|しておきましょう|しておきます|作ってくれます|変更していません|変えていません")),
+    ("AI口ぐせ", re.compile(r"正直、|思わず少し|思わず|気がします。|のかもしれません。|なんですよね。|ちゃいますね。|前の版|次の順|次の段|控えの印|画面の頭|検索の欄|領収の束|案内の紙|次のような|しておきましょう|しておきます|作ってくれます|変更していません|変えていません")),
     ("定型の結び", re.compile(r"と言えるでしょう|と言えます|ことでしょう|できるでしょう|極めて重要です|重要ですね|重要です|重要な機会となります|大きなきっかけになります|大切な視点|効果的な方法|生産性を左右します|所存です|誠心誠意|抜本的に|変わらぬご愛顧|完成度の高い一杯|かけがえのないパートナー")),
 ]
+
+
+def strip_cited_markdown(md: str) -> str:
+    """Mask fenced code/Mermaid blocks, Markdown tables, blockquotes, horizontal rules, and inline `...` citations."""
+    s = re.sub(r"```.*?```", "", md, flags=re.S)
+    lines = []
+    for line in s.splitlines():
+        ls = line.strip()
+        if ls.startswith("|") or ls.startswith(">") or ls.startswith("---"):
+            continue
+        lines.append(line)
+    s = "\n".join(lines)
+    s = re.sub(r"`[^`\n]+`", "対象表現", s)
+    s = re.sub(r"\n{3,}", "\n\n", s).strip()
+    return s
 
 
 def load_artifacts(repo_id: str, model_dir: str | None):
@@ -62,13 +78,39 @@ def score_text(tok: Tokenizer, sess: ort.InferenceSession, text: str):
     logits_all = []
     sems = []
     weights = []
-    for ch in chunks:
+    chunk_reports = []
+    for idx, ch in enumerate(chunks):
         inp = np.array([pre + ch + post], dtype=np.int64)
         outs = sess.run(None, {"input_ids": inp})
         lo = outs[0][0]
         s_idx = len(pre)
         e_idx = len(lo) - len(post) if post else len(lo)
-        logits_all.append(lo[s_idx:e_idx])
+        z = lo[s_idx:e_idx]
+        logits_all.append(z)
+        c_mean = float(z.mean()) if len(z) else 0.0
+        c_pt = round(100.0 / (1.0 + math.exp(-c_mean)), 1)
+
+        top_tokens = []
+        if len(outs) >= 2 and len(ch) > 0:
+            gr = outs[1][0][s_idx:e_idx]
+            top_i = np.argsort(gr)[-5:][::-1]
+            for ti in top_i:
+                if float(gr[ti]) > 0.15:
+                    piece = tok.decode([ch[int(ti)]]).replace("\n", "↵").strip()
+                    if piece:
+                        top_tokens.append(f"{piece}({float(gr[ti]):+.2f})")
+
+        preview = tok.decode(ch[:20]).replace("\n", " ").strip()[:36]
+        chunk_reports.append(
+            {
+                "index": idx,
+                "score": c_pt,
+                "logit": round(c_mean, 2),
+                "preview": preview,
+                "top_ai_tokens": top_tokens,
+            }
+        )
+
         if len(outs) >= 3:
             sems.append(outs[2][0].astype(np.float64))
             weights.append(max(len(ch), 1))
@@ -81,7 +123,7 @@ def score_text(tok: Tokenizer, sess: ort.InferenceSession, text: str):
         norm = float(np.linalg.norm(v))
         if norm > 0:
             sem = v / norm
-    return round(pt, 1), sem
+    return round(pt, 1), round(mean_logit, 2), sem, chunk_reports
 
 
 def edit_distance(a: str, b: str) -> int:
@@ -109,6 +151,7 @@ def analyze_style(text: str, pt: float):
     kanji_pct = round(len(re.findall(r"[一-龥]", t)) * 100 / ja_len)
     commas = t.count("、")
     ha_comma = len(re.findall(r"は、", t))
+    parens = len(re.findall(r"（[^）]{1,60}）|\([^)]{1,60}\)", t))
 
     raw_sents = [s.strip() for s in re.split(r"[。！？!?\n]+", t) if len(s.strip()) >= 3]
     sents = [len(s) for s in raw_sents]
@@ -166,6 +209,13 @@ def analyze_style(text: str, pt: float):
     elif not has_topic_lex and not is_clear and commas >= 6 and (commas * 100 / max(n, 1)) >= 3.2:
         issues.append(f"読点の区切りが多い（{commas}個）")
 
+    if not is_clear and parens >= 2 and (parens * 1000 / max(n, 1)) >= 4.0:
+        issues.append(f"丸括弧の補足が多い（{parens}箇所）")
+
+    bullet_lines = len(re.findall(r"(?m)^\s*(?:[-*+]|\d+\.)\s+", t))
+    if not is_clear and bullet_lines >= 3:
+        issues.append(f"箇条書き構造（{bullet_lines}行→散文段落へほぐすと改善）")
+
     claude_no = len(re.findall(r"(?<![こそあど])の[一-龥](?=[はがをでにもとへや、。])", t))
     if (t.count("の") * 100 / ja_len) >= 6.8 and claude_no >= 3 and not is_clear:
         issues.append("助詞「の」の連続")
@@ -180,6 +230,7 @@ def analyze_style(text: str, pt: float):
         "sentence_lengths": sents,
         "commas": commas,
         "ha_commas": ha_comma,
+        "parens": parens,
         "kanji_pct": kanji_pct,
         "issues": issues,
         "short_warning": n < MIN_LEN,
@@ -195,37 +246,56 @@ def read_input(text_arg: str | None, file_arg: str | None) -> str:
 
 
 def main():
-    ap = argparse.ArgumentParser(description="Setsuna AI赤ペン CLI")
+    ap = argparse.ArgumentParser(description="Setsuna AI赤ペン CLI (v1.2.0)")
     ap.add_argument("--text", help="採点する文章")
     ap.add_argument("--file", help="採点するテキストファイル")
     ap.add_argument("--orig-text", help="比較元の文章（意味一致率・変更率を算出）")
     ap.add_argument("--orig", help="比較元のテキストファイル")
+    ap.add_argument("--mask-quotes", action="store_true", help="Markdownのコードブロック・表・引用(> )・インライン(`...`)を除外して地の文のみを採点")
+    ap.add_argument("--chunks", action="store_true", help="長文のチャンク別スコアとAI寄与トークンを表示")
     ap.add_argument("--repo", default=DEFAULT_REPO, help="Hugging Face モデル ID")
     ap.add_argument("--model-dir", help="ローカルのモデルディレクトリを直接指定")
     ap.add_argument("--json", action="store_true", help="JSON形式で出力")
     args = ap.parse_args()
 
-    text = read_input(args.text, args.file)
-    if not text:
+    raw_text = read_input(args.text, args.file)
+    if not raw_text:
         print("エラー: 採点する文章が空です。", file=sys.stderr)
         sys.exit(1)
 
+    eval_target = strip_cited_markdown(raw_text) if args.mask_quotes else raw_text
+    if not eval_target:
+        print("エラー: マスク後の採点対象本文が空です。", file=sys.stderr)
+        sys.exit(1)
+
     tok, sess = load_artifacts(args.repo, args.model_dir)
-    pt, sem = score_text(tok, sess, text)
-    style = analyze_style(text, pt)
+    pt, mean_logit, sem, chunk_reports = score_text(tok, sess, eval_target)
+    style = analyze_style(eval_target, pt)
+
+    worst_chunk = min(chunk_reports, key=lambda c: c["logit"]) if chunk_reports else None
 
     result = {
         "score": pt,
+        "mean_logit": mean_logit,
         "cleared": pt >= CLEAR_PT and style["chars"] >= MIN_LEN and not (style["chars"] >= 115 and style["commas"] == 0),
+        "masked_quotes": args.mask_quotes,
         **style,
     }
+    if args.mask_quotes:
+        result["raw_chars"] = len(raw_text)
+    if len(chunk_reports) > 1 and worst_chunk is not None:
+        result["chunk_count"] = len(chunk_reports)
+        result["worst_chunk"] = worst_chunk
+    if args.chunks:
+        result["chunks"] = chunk_reports
 
     if args.orig_text is not None or args.orig is not None:
-        orig_text = read_input(args.orig_text, args.orig)
-        orig_pt, orig_sem = score_text(tok, sess, orig_text)
+        orig_raw = read_input(args.orig_text, args.orig)
+        orig_eval = strip_cited_markdown(orig_raw) if args.mask_quotes else orig_raw
+        orig_pt, _, orig_sem, _ = score_text(tok, sess, orig_eval)
         sim = round(float(np.dot(orig_sem, sem)) * 100) if (orig_sem is not None and sem is not None) else None
-        dist = edit_distance(orig_text, text)
-        edit_pct = round(100 * dist / max(len(orig_text), 1))
+        dist = edit_distance(orig_eval, eval_target)
+        edit_pct = round(100 * dist / max(len(orig_eval), 1))
         result["orig_score"] = orig_pt
         result["delta"] = round(pt - orig_pt, 1)
         result["semantic_similarity"] = sim
@@ -237,11 +307,21 @@ def main():
         print(json.dumps(result, ensure_ascii=False, indent=2))
     else:
         status = "クリア（人間寄り）" if result["cleared"] else ("人間寄り" if pt >= CLEAR_PT else "AI寄り")
-        print(f"スコア: {pt}点 [{status}]（{style['chars']}字・{style['sentences']}文・読点{style['commas']}個・漢字{style['kanji_pct']}%）")
+        mask_note = f"・マスク前{len(raw_text)}字" if args.mask_quotes else ""
+        print(f"スコア: {pt}点 [{status}]（{style['chars']}字{mask_note}・{style['sentences']}文・読点{style['commas']}個・漢字{style['kanji_pct']}%）")
         if "orig_score" in result:
             print(f"比較: {result['orig_score']}点 → {pt}点（{result['delta']:+.1f}点） / 意味の一致: {result['semantic_similarity']}% / 変更率: {result['edit_ratio']}%")
         if style["short_warning"]:
             print("注意: 110字未満のため点数が安定しないことがあります。")
+        if len(chunk_reports) > 1 and worst_chunk is not None and (not result["cleared"] or args.chunks):
+            tops = " / ".join(worst_chunk["top_ai_tokens"][:4]) or "なし"
+            print(f"最弱チャンク: #{worst_chunk['index']} ({worst_chunk['score']}点, logit {worst_chunk['logit']:+.2f}) 「{worst_chunk['preview']}…」 [急所: {tops}]")
+        if args.chunks and len(chunk_reports) > 1:
+            print("チャンク別内訳:")
+            for c in chunk_reports:
+                tops = ", ".join(c["top_ai_tokens"][:3])
+                extra = f" | 急所: {tops}" if tops else ""
+                print(f"  #{c['index']:02d}: {c['score']:5.1f}点 ({c['logit']:+6.2f}) | {c['preview']}{extra}")
         if style["issues"]:
             print("検出されたAIのくせ:")
             for it in style["issues"]:

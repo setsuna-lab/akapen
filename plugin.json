@@ -2,7 +2,7 @@
   "$schema": "https://antigravity.google/schemas/v1/plugin.json",
   "name": "akapen",
   "displayName": "Setsuna AI赤ペン",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "description": "日本語のAIっぽさをローカルONNXモデルで0〜100点採点し、意味を保ったまま人間らしい自然な日本語へ推敲するスキル。Local ONNX Japanese AI-ness scorer & naturalizer.",
   "logo": "assets/logo.png",
   "suggestedPrompts": [
