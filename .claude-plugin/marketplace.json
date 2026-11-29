@@ -1,7 +1,7 @@
 {
   "$schema": "https://anthropic.com/claude-code/marketplace.schema.json",
   "name": "setsuna-lab",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "Setsuna Lab の日本語テキスト支援プラグイン集（Setsuna AI赤ペンなど）",
   "owner": {
     "name": "Setsuna Lab",
@@ -12,7 +12,7 @@
       "name": "akapen",
       "source": "./",
       "description": "日本語のAIっぽさをローカルONNXモデルで0〜100点採点し、意味の一致率を保ちながら自然な日本語へ推敲するスキル",
-      "version": "1.0.0",
+      "version": "1.1.0",
       "author": {
         "name": "Setsuna Lab",
         "url": "https://setsuna-lab.com"

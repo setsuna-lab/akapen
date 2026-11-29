@@ -11,7 +11,8 @@ description: Score Japanese text for AI-ness (0-100, higher is more human) with 
 
 1. **初回採点＆文体診断**
    - 対象テキストを `scripts/akapen.py` に渡して、現在の点数（`score`）と検出された AI のくせ（`issues`）を確認する。
-   - 初回実行時のみ Hugging Face からモデル（約 384 MB）がローカルキャッシュに自動保存される。文章は外部へ送信されない。
+   - 初回実行時のみ Hugging Face からモデル（約 404 MB）がローカルキャッシュに自動保存される。文章は外部へ送信されない。
+   - 最新モデル（`v2026.11.29.1`）は表層の言い回しだけでなく、**冒頭・結びの談話位置や文順序のテンプレート性**も見て判定するため、語句の言い換えだけでなく構成・流れから直すのが効果的。
    ```bash
    uv run <skill-dir>/scripts/akapen.py --file draft.txt --json
    ```

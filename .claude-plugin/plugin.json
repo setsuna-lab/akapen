@@ -1,6 +1,6 @@
 {
   "name": "akapen",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "日本語のAIっぽさをローカルONNXモデル（setsuna-lab/akapen）で0〜100点採点し、意味を保ったまま人間らしい日本語へ推敲するスキル。",
   "author": {
     "name": "Setsuna Lab",
