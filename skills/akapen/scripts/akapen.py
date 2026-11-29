@@ -37,6 +37,29 @@ AI_BUCKETS = [
 ]
 
 
+AI_HEADING_RX = re.compile(
+    r"の罠|の壁|の指紋|の死守|徹底解剖|逆説\d+[:：]|今日から使える|ビフォー・アフター|書き方の差だけ"
+)
+
+
+def analyze_headings(tok: Tokenizer, sess: ort.InferenceSession, clean_text: str):
+    """Inspect Markdown headings (# ..) for AI catchphrase clichés and section-opening scores."""
+    reports = []
+    for m in re.finditer(r"(?m)^(#{1,3})\s+(.+)$", clean_text):
+        raw_h = m.group(0).strip()
+        title = m.group(2).strip()
+        flags = []
+        hit = AI_HEADING_RX.findall(title)
+        if hit:
+            flags.append(f"AI見出し語({','.join(dict.fromkeys(hit))})")
+        if len(title) >= 28:
+            flags.append(f"長すぎ({len(title)}字)")
+        seg = clean_text[m.start() : m.start() + 650]
+        pt, ml, _, _ = score_text(tok, sess, seg) if len(seg) >= MIN_LEN else (None, None, None, None)
+        reports.append({"heading": raw_h, "section_score": pt, "section_logit": ml, "flags": flags})
+    return reports
+
+
 def strip_cited_markdown(md: str) -> str:
     """Mask fenced code/Mermaid blocks, Markdown tables, images, blockquotes, horizontal rules, and inline `...` citations."""
     s = re.sub(r"```.*?```", "", md, flags=re.S)
@@ -217,6 +240,15 @@ def analyze_style(text: str, pt: float):
     if not is_clear and bullet_lines >= 3:
         issues.append(f"箇条書き構造（{bullet_lines}行→散文段落へほぐすと改善）")
 
+    heading_hits = []
+    for hm in re.finditer(r"(?m)^#{1,3}\s+(.+)$", t):
+        ht = hm.group(1).strip()
+        if AI_HEADING_RX.search(ht) or len(ht) >= 32:
+            heading_hits.append(short_quote(ht))
+    if heading_hits:
+        q = "".join(heading_hits[:2]) + (f"他{len(heading_hits) - 2}" if len(heading_hits) > 2 else "")
+        issues.append(f"見出しのAI調 {q}")
+
     claude_no = len(re.findall(r"(?<![こそあど])の[一-龥](?=[はがをでにもとへや、。])", t))
     if (t.count("の") * 100 / ja_len) >= 6.8 and claude_no >= 3 and not is_clear:
         issues.append("助詞「の」の連続")
@@ -247,13 +279,14 @@ def read_input(text_arg: str | None, file_arg: str | None) -> str:
 
 
 def main():
-    ap = argparse.ArgumentParser(description="Setsuna AI赤ペン CLI (v1.2.0)")
+    ap = argparse.ArgumentParser(description="Setsuna AI赤ペン CLI (v1.2.1)")
     ap.add_argument("--text", help="採点する文章")
     ap.add_argument("--file", help="採点するテキストファイル")
     ap.add_argument("--orig-text", help="比較元の文章（意味一致率・変更率を算出）")
     ap.add_argument("--orig", help="比較元のテキストファイル")
     ap.add_argument("--mask-quotes", action="store_true", help="Markdownのコードブロック・表・引用(> )・インライン(`...`)を除外して地の文のみを採点")
     ap.add_argument("--chunks", action="store_true", help="長文のチャンク別スコアとAI寄与トークンを表示")
+    ap.add_argument("--check-headings", action="store_true", help="各見出しのAI表現と直後段落の立ち上がりスコアを個別に診断")
     ap.add_argument("--repo", default=DEFAULT_REPO, help="Hugging Face モデル ID")
     ap.add_argument("--model-dir", help="ローカルのモデルディレクトリを直接指定")
     ap.add_argument("--json", action="store_true", help="JSON形式で出力")
@@ -289,6 +322,9 @@ def main():
         result["worst_chunk"] = worst_chunk
     if args.chunks:
         result["chunks"] = chunk_reports
+    heading_reports = analyze_headings(tok, sess, eval_target) if args.check_headings else []
+    if args.check_headings:
+        result["headings"] = heading_reports
 
     if args.orig_text is not None or args.orig is not None:
         orig_raw = read_input(args.orig_text, args.orig)
@@ -323,6 +359,12 @@ def main():
                 tops = ", ".join(c["top_ai_tokens"][:3])
                 extra = f" | 急所: {tops}" if tops else ""
                 print(f"  #{c['index']:02d}: {c['score']:5.1f}点 ({c['logit']:+6.2f}) | {c['preview']}{extra}")
+        if args.check_headings and heading_reports:
+            print(f"見出し別診断（全{len(heading_reports)}件）:")
+            for h in heading_reports:
+                sc_s = f"{h['section_score']:5.1f}点" if h["section_score"] is not None else "  ---"
+                fl_s = f" [{', '.join(h['flags'])}]" if h["flags"] else ""
+                print(f"  {sc_s} | {h['heading']}{fl_s}")
         if style["issues"]:
             print("検出されたAIのくせ:")
             for it in style["issues"]:
