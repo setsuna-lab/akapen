@@ -38,15 +38,16 @@ AI_BUCKETS = [
 
 
 def strip_cited_markdown(md: str) -> str:
-    """Mask fenced code/Mermaid blocks, Markdown tables, blockquotes, horizontal rules, and inline `...` citations."""
+    """Mask fenced code/Mermaid blocks, Markdown tables, images, blockquotes, horizontal rules, and inline `...` citations."""
     s = re.sub(r"```.*?```", "", md, flags=re.S)
     lines = []
     for line in s.splitlines():
         ls = line.strip()
-        if ls.startswith("|") or ls.startswith(">") or ls.startswith("---"):
+        if ls.startswith("|") or ls.startswith(">") or ls.startswith("---") or ls.startswith("!["):
             continue
         lines.append(line)
     s = "\n".join(lines)
+    s = re.sub(r"!\[[^\]]*\]\([^)]*\)", "", s)
     s = re.sub(r"`[^`\n]+`", "対象表現", s)
     s = re.sub(r"\n{3,}", "\n\n", s).strip()
     return s
