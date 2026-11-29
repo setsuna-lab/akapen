@@ -1,11 +1,17 @@
 # Setsuna AI赤ペン Skill (`setsuna-lab/akapen`)
 
-日本語の文章が「人間らしいか・AIっぽいか」をローカル ONNX モデル（[setsuna-lab/akapen](https://huggingface.co/setsuna-lab/akapen)）で **0〜100 点** 採点し、書き換え前後の**意味の一致率**を測りながら自然な日本語へ推敲するための Agent Skill / Claude Code プラグインです。
+日本語の文章が「人間らしいか・AIっぽいか」をローカル ONNX モデル（[setsuna-lab/akapen](https://huggingface.co/setsuna-lab/akapen)）で **0〜100 点** 採点し、書き換え前後の**意味の一致率**を測りながら自然な日本語へ推敲するための Agent Skill / Antigravity・Claude Code プラグインです。
 
 - **Web版（ブラウザ完結）**: https://akapen.setsuna-lab.com
 - **モデル（Hugging Face）**: https://huggingface.co/setsuna-lab/akapen
 
 ## インストール
+
+### Google Antigravity
+
+```bash
+agy plugin install https://github.com/setsuna-lab/akapen
+```
 
 ### Agent Skills CLI（Claude Code / Codex / Cursor / Antigravity など）
 
