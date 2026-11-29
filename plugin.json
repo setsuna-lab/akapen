@@ -4,7 +4,7 @@
   "displayName": "Setsuna AI赤ペン",
   "version": "1.1.0",
   "description": "日本語のAIっぽさをローカルONNXモデルで0〜100点採点し、意味を保ったまま人間らしい自然な日本語へ推敲するスキル。Local ONNX Japanese AI-ness scorer & naturalizer.",
-  "logo": "assets/logo.png",
+  "logo": "assets/logo.svg",
   "suggestedPrompts": [
     "この日本語の文章をSetsuna AI赤ペンで採点して、AIっぽい箇所を診断して",
     "この下書きを元の意味を保ったまま80点以上の自然な日本語に推敲して",
