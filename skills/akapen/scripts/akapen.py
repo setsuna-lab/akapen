@@ -23,7 +23,7 @@ from huggingface_hub import hf_hub_download
 from tokenizers import Tokenizer
 
 DEFAULT_REPO = "setsuna-lab/akapen"
-MAX_CHUNK = 320
+MAX_CHUNK = 1024
 CLEAR_PT = 80.0
 MIN_LEN = 110
 
