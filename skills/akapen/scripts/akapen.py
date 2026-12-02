@@ -278,14 +278,38 @@ def read_input(text_arg: str | None, file_arg: str | None) -> str:
     return sys.stdin.read().strip()
 
 
+def analyze_sentence_impacts(tok, sess, text: str, base_logit: float, max_sents: int = 20) -> list[dict]:
+    """Leave-one-sentence-out で各文がどれだけ AI 判定 (mean_logit) を押し下げているかを診断する。"""
+    parts = [s.strip() for s in re.split(r"(?<=[。！？!?])|\n+", text) if s.strip()]
+    if len(parts) < 2 or len(parts) > max_sents:
+        return []
+    impacts = []
+    for idx, sent in enumerate(parts):
+        if len(sent) < 6:
+            continue
+        rest = "".join(p for j, p in enumerate(parts) if j != idx)
+        if len(rest) < 25:
+            continue
+        _, lg_wo, _, _ = score_text(tok, sess, rest)
+        d_lg = round(lg_wo - base_logit, 2)
+        impacts.append({
+            "index": idx + 1,
+            "delta_logit_if_removed": d_lg,
+            "text": sent,
+        })
+    impacts.sort(key=lambda x: x["delta_logit_if_removed"], reverse=True)
+    return impacts[:6]
+
+
 def main():
-    ap = argparse.ArgumentParser(description="Setsuna AI赤ペン CLI (v1.2.1)")
+    ap = argparse.ArgumentParser(description="Setsuna AI赤ペン CLI (v1.3.0)")
     ap.add_argument("--text", help="採点する文章")
     ap.add_argument("--file", help="採点するテキストファイル")
     ap.add_argument("--orig-text", help="比較元の文章（意味一致率・変更率を算出）")
     ap.add_argument("--orig", help="比較元のテキストファイル")
     ap.add_argument("--mask-quotes", action="store_true", help="Markdownのコードブロック・表・引用(> )・インライン(`...`)を除外して地の文のみを採点")
     ap.add_argument("--chunks", action="store_true", help="長文のチャンク別スコアとAI寄与トークンを表示")
+    ap.add_argument("--sentences", action="store_true", help="文ごとのAI寄与（削除時のlogit改善量）を診断")
     ap.add_argument("--check-headings", action="store_true", help="各見出しのAI表現と直後段落の立ち上がりスコアを個別に診断")
     ap.add_argument("--repo", default=DEFAULT_REPO, help="Hugging Face モデル ID")
     ap.add_argument("--model-dir", help="ローカルのモデルディレクトリを直接指定")
@@ -305,16 +329,20 @@ def main():
     tok, sess = load_artifacts(args.repo, args.model_dir)
     pt, mean_logit, sem, chunk_reports = score_text(tok, sess, eval_target)
     style = analyze_style(eval_target, pt)
+    smooth_score = round(100.0 / (1.0 + math.exp(-mean_logit / 3.5)), 1)
 
     worst_chunk = min(chunk_reports, key=lambda c: c["logit"]) if chunk_reports else None
 
     result = {
         "score": pt,
+        "smooth_score": smooth_score,
         "mean_logit": mean_logit,
         "cleared": pt >= CLEAR_PT and style["chars"] >= MIN_LEN and not (style["chars"] >= 115 and style["commas"] == 0),
         "masked_quotes": args.mask_quotes,
         **style,
     }
+    if worst_chunk is not None and worst_chunk.get("top_ai_tokens"):
+        result["top_ai_tokens"] = worst_chunk["top_ai_tokens"]
     if args.mask_quotes:
         result["raw_chars"] = len(raw_text)
     if len(chunk_reports) > 1 and worst_chunk is not None:
@@ -322,6 +350,13 @@ def main():
         result["worst_chunk"] = worst_chunk
     if args.chunks:
         result["chunks"] = chunk_reports
+    sent_impacts = (
+        analyze_sentence_impacts(tok, sess, eval_target, mean_logit)
+        if (args.sentences or (pt < CLEAR_PT and len(eval_target) <= 1800))
+        else []
+    )
+    if sent_impacts:
+        result["sentence_impacts"] = sent_impacts
     heading_reports = analyze_headings(tok, sess, eval_target) if args.check_headings else []
     if args.check_headings:
         result["headings"] = heading_reports
@@ -329,12 +364,14 @@ def main():
     if args.orig_text is not None or args.orig is not None:
         orig_raw = read_input(args.orig_text, args.orig)
         orig_eval = strip_cited_markdown(orig_raw) if args.mask_quotes else orig_raw
-        orig_pt, _, orig_sem, _ = score_text(tok, sess, orig_eval)
+        orig_pt, orig_logit, orig_sem, _ = score_text(tok, sess, orig_eval)
         sim = round(float(np.dot(orig_sem, sem)) * 100) if (orig_sem is not None and sem is not None) else None
         dist = edit_distance(orig_eval, eval_target)
         edit_pct = round(100 * dist / max(len(orig_eval), 1))
         result["orig_score"] = orig_pt
+        result["orig_logit"] = orig_logit
         result["delta"] = round(pt - orig_pt, 1)
+        result["delta_logit"] = round(mean_logit - orig_logit, 2)
         result["semantic_similarity"] = sim
         result["edit_ratio"] = edit_pct
         if sim is not None and sim < 50:
@@ -345,11 +382,17 @@ def main():
     else:
         status = "クリア（人間寄り）" if result["cleared"] else ("人間寄り" if pt >= CLEAR_PT else "AI寄り")
         mask_note = f"・マスク前{len(raw_text)}字" if args.mask_quotes else ""
-        print(f"スコア: {pt}点 [{status}]（{style['chars']}字{mask_note}・{style['sentences']}文・読点{style['commas']}個・漢字{style['kanji_pct']}%）")
+        print(f"スコア: {pt}点 [{status}] (smooth={smooth_score}, logit={mean_logit:+.2f})（{style['chars']}字{mask_note}・{style['sentences']}文・読点{style['commas']}個・漢字{style['kanji_pct']}%）")
         if "orig_score" in result:
-            print(f"比較: {result['orig_score']}点 → {pt}点（{result['delta']:+.1f}点） / 意味の一致: {result['semantic_similarity']}% / 変更率: {result['edit_ratio']}%")
+            print(f"比較: {result['orig_score']}点 → {pt}点（{result['delta']:+.1f}点, logit {result['delta_logit']:+.2f}） / 意味の一致: {result['semantic_similarity']}% / 変更率: {result['edit_ratio']}%")
         if style["short_warning"]:
             print("注意: 110字未満のため点数が安定しないことがあります。")
+        if result.get("top_ai_tokens"):
+            print(f"AI寄与上位トークン: {' / '.join(result['top_ai_tokens'][:6])}")
+        if sent_impacts:
+            print("文別AI寄与（正の値が大きい文ほどAI判定を強めている）:")
+            for si in sent_impacts[:4]:
+                print(f"  文#{si['index']:02d} ({si['delta_logit_if_removed']:+5.2f} logit): {si['text'][:60]}")
         if len(chunk_reports) > 1 and worst_chunk is not None and (not result["cleared"] or args.chunks):
             tops = " / ".join(worst_chunk["top_ai_tokens"][:4]) or "なし"
             print(f"最弱チャンク: #{worst_chunk['index']} ({worst_chunk['score']}点, logit {worst_chunk['logit']:+.2f}) 「{worst_chunk['preview']}…」 [急所: {tops}]")
