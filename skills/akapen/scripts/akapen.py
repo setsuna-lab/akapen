@@ -8,9 +8,10 @@
 #   "numpy>=1.26.0",
 # ]
 # ///
-"""Setsuna AI赤ペン CLI (v1.2.0) — 日本語AI判定（0〜100点）・意味の一致率・チャンク別急所＆文体診断。"""
+"""Setsuna AI赤ペン CLI (v1.4.0) — 日本語AI判定（0〜100点）・意味の一致率・内部回路4軸＆意味軌跡診断。"""
 
 import argparse
+import collections
 import json
 import math
 import os
@@ -28,18 +29,31 @@ CLEAR_PT = 80.0
 MIN_LEN = 110
 
 AI_BUCKETS = [
-    ("主題・枠組み", re.compile(r"(?:こと|もの|の|点|習慣|存在|日々|時間)は、|というのは、|[一-龥]{2}においては?、|においては?、")),
+    ("主題・枠組み", re.compile(r"(?:こと|もの|の|点|習慣|存在|日々|時間)は、|というのは、|[一-龥]{2}においては?、|においては?、|のは、[^。]{2,34}(?:です|ます)[^ぁ-ゖ]")),
     ("強調・対比", re.compile(r"単なる(?!.*ということ)[^。、]{1,14}(?:にとどまらず|の枠を超え|の域を超え)|ではなく、|だけでなく、|である反面、|特筆すべきは?|にほかなりません|を物語っています|正体として浮かび上がる|絶妙なハーモニー|感動体験|必見の一作")),
     ("案内板・予告", re.compile(r"(?:続く|ここからの|後半の)第\d+章|本稿では[^。]{0,30}(?:解説し|見ていき|たどって)|この記事では[^。]{0,30}解説し|土台になっているのが|特徴が(?:もう)?[0-9０-９一二三四五]+つあり")),
     ("硬いつなぎ", re.compile(r"(?:また|さらに|あわせて|一方で|なお|まずは|引き続き)、|[一-龥]{2}(?:し|始め|見直し|徹底し|重ね|活かし|共感し)、")),
-    ("AI口ぐせ", re.compile(r"正直、|思わず少し|思わず|気がします。|のかもしれません。|なんですよね。|ちゃいますね。|前の版|次の順|次の段|控えの印|画面の頭|検索の欄|領収の束|案内の紙|次のような|しておきましょう|しておきます|作ってくれます|変更していません|変えていません")),
+    ("作られた口語", re.compile(r"。でも[、 ]?(?=[ぁ-ゖ一-龥ァ-ヺ])|(?:^|\n)あと[、 ]|。あと[、 ]|んだよね。|じゃん。|のよ。|でしょ。|なんですよね。|ちゃいますね。|(?:^|\n)(?:ところで|そういえば)、")),
+    ("AI口ぐせ", re.compile(r"正直、|思わず少し|思わず|気がします。|のかもしれません。|前の版|次の順|次の段|控えの印|画面の頭|検索の欄|領収の束|案内の紙|画面の端に|次のような|しておきましょう|しておきます|作ってくれます|変更していません|変えていません")),
     ("定型の結び", re.compile(r"と言えるでしょう|と言えます|ことでしょう|できるでしょう|極めて重要です|重要ですね|重要です|重要な機会となります|大きなきっかけになります|大切な視点|効果的な方法|生産性を左右します|所存です|誠心誠意|抜本的に|変わらぬご愛顧|完成度の高い一杯|かけがえのないパートナー")),
 ]
-
 
 AI_HEADING_RX = re.compile(
     r"の罠|の壁|の指紋|の死守|徹底解剖|逆説\d+[:：]|今日から使える|ビフォー・アフター|書き方の差だけ"
 )
+
+
+def split_sentences_for_sem(text: str) -> list[str]:
+    parts = re.split(r"(?<=[。！？!?\n])", text.strip())
+    out, buf = [], ""
+    for p in parts:
+        buf += p
+        if len(buf.strip()) >= 8 and re.search(r"[。！？!?\n]$", buf):
+            out.append(buf.strip())
+            buf = ""
+    if len(buf.strip()) >= 8:
+        out.append(buf.strip())
+    return out
 
 
 def analyze_headings(tok: Tokenizer, sess: ort.InferenceSession, clean_text: str):
@@ -55,7 +69,10 @@ def analyze_headings(tok: Tokenizer, sess: ort.InferenceSession, clean_text: str
         if len(title) >= 28:
             flags.append(f"長すぎ({len(title)}字)")
         seg = clean_text[m.start() : m.start() + 650]
-        pt, ml, _, _ = score_text(tok, sess, seg) if len(seg) >= MIN_LEN else (None, None, None, None)
+        if len(seg) >= MIN_LEN:
+            pt, ml, _, _, _ = score_text(tok, sess, seg)
+        else:
+            pt, ml = None, None
         reports.append({"heading": raw_h, "section_score": pt, "section_logit": ml, "flags": flags})
     return reports
 
@@ -101,6 +118,7 @@ def score_text(tok: Tokenizer, sess: ort.InferenceSession, text: str):
 
     logits_all = []
     sems = []
+    diags = []
     weights = []
     chunk_reports = []
     for idx, ch in enumerate(chunks):
@@ -135,19 +153,181 @@ def score_text(tok: Tokenizer, sess: ort.InferenceSession, text: str):
             }
         )
 
+        w_ch = max(len(ch), 1)
+        weights.append(w_ch)
         if len(outs) >= 3:
             sems.append(outs[2][0].astype(np.float64))
-            weights.append(max(len(ch), 1))
+        if len(outs) >= 4 and outs[3].shape[-1] >= 12:
+            diags.append(outs[3][0].astype(np.float64))
 
-    mean_logit = float(np.concatenate(logits_all).mean()) if logits_all else 0.0
+    z_concat = np.concatenate(logits_all) if logits_all else np.zeros(1, dtype=np.float32)
+    mean_logit = float(z_concat.mean())
     pt = 100.0 / (1.0 + math.exp(-mean_logit))
     sem = None
     if sems:
-        v = np.average(sems, axis=0, weights=weights)
+        v = np.average(sems, axis=0, weights=weights[: len(sems)])
         norm = float(np.linalg.norm(v))
         if norm > 0:
             sem = v / norm
-    return round(pt, 1), round(mean_logit, 2), sem, chunk_reports
+    diag_vec = None
+    if diags:
+        diag_vec = np.average(diags, axis=0, weights=weights[: len(diags)])
+    raw_info = {"body_ids": body, "z_tokens": z_concat, "diag_vec": diag_vec}
+    return round(pt, 1), round(mean_logit, 2), sem, chunk_reports, raw_info
+
+
+def compute_sem_step_cv(tok: Tokenizer, sess: ort.InferenceSession, text: str) -> float | None:
+    sents = split_sentences_for_sem(text)
+    if len(sents) < 4 or len(sents) > 16:
+        return None
+    edge = tok.encode("", add_special_tokens=True).ids
+    pre = edge[:1] if len(edge) >= 2 else []
+    post = edge[1:2] if len(edge) >= 2 else []
+    vecs = []
+    for s in sents:
+        b = tok.encode(s, add_special_tokens=False).ids[:180]
+        if len(b) < 3:
+            continue
+        outs = sess.run(None, {"input_ids": np.array([pre + b + post], dtype=np.int64)})
+        if len(outs) >= 3:
+            vecs.append(outs[2][0].astype(np.float64))
+    if len(vecs) < 4:
+        return None
+    E = np.stack(vecs, axis=0)
+    steps = np.linalg.norm(E[1:] - E[:-1], axis=1)
+    m = float(np.mean(steps))
+    if m < 1e-6:
+        return None
+    return round(float(np.std(steps) / m), 3)
+
+
+def build_neural_diagnosis(
+    tok: Tokenizer,
+    sess: ort.InferenceSession,
+    text: str,
+    pt: float,
+    mean_logit: float,
+    style: dict,
+    raw_info: dict,
+) -> dict | None:
+    diag = raw_info.get("diag_vec")
+    z = raw_info.get("z_tokens")
+    body_ids = raw_info.get("body_ids") or []
+    if diag is None or z is None or len(z) < 6:
+        return None
+
+    l00, slid_dla, glob_dla, mlp_dla, base_lg, slot_delta, open_lg, mid_lg, close_lg, ord_p, cord_p, master_dla = [
+        float(x) for x in diag[:12]
+    ]
+
+    z_std = float(np.std(z))
+    z_iqr = float(np.percentile(z, 90) - np.percentile(z, 10))
+    z_skew = float(np.mean(((z - z.mean()) / (z_std + 1e-6)) ** 3))
+
+    # Sentence-level token logit averages (single-pass approximation of worst sentence)
+    sent_means = []
+    cur = []
+    for tid, zv in zip(body_ids, z):
+        cur.append(float(zv))
+        s_piece = tok.decode([int(tid)])
+        if re.search(r"[。！？!?\n]", s_piece):
+            if len(cur) >= 4:
+                sent_means.append(float(np.mean(cur)))
+            cur = []
+    if len(cur) >= 4:
+        sent_means.append(float(np.mean(cur)))
+    worst_sent_idx = int(np.argmin(sent_means) + 1) if sent_means else 1
+    worst_sent_gap = float(mean_logit - min(sent_means)) if len(sent_means) >= 2 else 0.0
+
+    sem_cv = compute_sem_step_cv(tok, sess, text) if pt < CLEAR_PT else None
+
+    if cord_p < 0.55 or ord_p < 0.18:
+        order_state = "broken_flow"
+    elif ord_p >= 0.82:
+        order_state = "rigid_template"
+    else:
+        order_state = "natural"
+
+    pos_map = {"opening": open_lg, "middle": mid_lg, "closing": close_lg}
+    weakest_pos = min(pos_map, key=pos_map.get)
+
+    # Normalized axis severities (more negative = stronger bottleneck)
+    axis_scores = {
+        "notation_vocab": l00 - (0.8 if style["kanji_low"] or style["kanji_repeat_low"] else 0.0),
+        "local_phrasing": slid_dla * 1.6,
+        "global_rhythm": glob_dla * 0.75 - (0.6 if (sem_cv is not None and sem_cv < 0.145) else 0.0),
+        "discourse_flow": slot_delta * 1.4 - (0.9 if order_state != "natural" else 0.0),
+    }
+    primary_bottleneck = min(axis_scores, key=axis_scores.get)
+
+    is_clear = pt >= CLEAR_PT and not (style["chars"] >= 115 and style["commas"] == 0)
+    if is_clear:
+        failure_mode = "clear"
+    elif order_state == "broken_flow":
+        failure_mode = "chopped_flow"
+    elif len(sent_means) >= 3 and worst_sent_gap >= 1.55 and np.median(sent_means) > -0.8:
+        failure_mode = "pinpoint_landmine"
+    elif z_skew >= 0.38 and z_iqr >= 3.2:
+        failure_mode = "colloquial_camouflage"
+    else:
+        failure_mode = "global_skeleton"
+
+    # Build targeted prescription grounded in neural evidence
+    rx_parts = []
+    if is_clear:
+        rx_parts.append("全層・談話スロットとも人間圏で安定しています。")
+    else:
+        if failure_mode == "chopped_flow":
+            rx_parts.append("不自然な細切れ改行や文脈切断を順序ヘッドが検知しています。自然な散文段落に戻してください。")
+        elif failure_mode == "pinpoint_landmine":
+            rx_parts.append(f"全体のトーンは自然ですが、第{worst_sent_idx}文付近（ギャップ -{worst_sent_gap:.1f} logit）だけが強く足を引っ張っています。その文を集中してほぐせばクリア圏に入ります。")
+        elif failure_mode == "colloquial_camouflage":
+            rx_parts.append("語尾や一部単語だけ口語にしても土台の構文がAIのままです（正の歪度大）。表層の口語足しをやめ、2文の従属結合と骨格変更を行ってください。")
+
+        if style["kanji_low"] or l00 <= -0.9:
+            rx_parts.append("表記・語彙層(L00)がAI寄りです。ひらがなに開きすぎた語を通常の漢字に戻し、作られた口語チャンク（.でも／あと／んだよね等）を外してください。")
+        if style["kanji_repeat_low"]:
+            rx_parts.append(f"漢字熟語の再出現率が {style['kanji_repeat_pct']}% と低く言い換え過多です。中心キーワードは別表現へ変えずにそのまま繰り返してください。")
+        if slid_dla <= -0.9 or style["parens"] >= 1:
+            rx_parts.append("1文内の言い回し層(Sliding)が減点しています。「〜は、」「〜し、」「〜のは〜です」や丸括弧（〜）を外し、25〜40字の細切れ文を「〜ので」「〜けれど」でつないでください。")
+        if glob_dla <= -1.5 or (sem_cv is not None and sem_cv < 0.145):
+            rx_parts.append("深層大域層(L12-18)が段落全体の均一テンポを検知しています。見出し直後の案内板を削り、具体的な細部で2文掘り下げてから次へ進む緩急をつけてください。")
+        if order_state == "rigid_template" or slot_delta <= -0.8:
+            pos_ja = {"opening": "書き出し（第1文）", "middle": "中盤の展開", "closing": "結び（最終文）"}[weakest_pos]
+            rx_parts.append(f"文の流れ・構成（特に{pos_ja}、テンプレ度 ord={ord_p:.2f}）が減点要因です。前置き導入や最終文の綺麗なまとめ・感情オチを削り、具体的な事実のまま終えてください。")
+
+    return {
+        "failure_mode": failure_mode,
+        "primary_bottleneck": primary_bottleneck,
+        "axes": {
+            "notation_vocab_l00": round(l00, 2),
+            "local_phrasing_dla": round(slid_dla, 2),
+            "global_rhythm_dla": round(glob_dla, 2),
+            "deep_mlp_dla": round(mlp_dla, 2),
+            "master_anchor_l18h3": round(master_dla, 2),
+            "discourse_slot_delta": round(slot_delta, 2),
+        },
+        "positions": {
+            "opening_logit": round(open_lg, 2),
+            "middle_logit": round(mid_lg, 2),
+            "closing_logit": round(close_lg, 2),
+            "weakest_position": weakest_pos,
+        },
+        "flow": {
+            "order_prob": round(ord_p, 2),
+            "char_order_prob": round(cord_p, 2),
+            "order_state": order_state,
+            "sem_step_cv": sem_cv,
+        },
+        "distribution": {
+            "logit_iqr": round(z_iqr, 2),
+            "logit_skew": round(z_skew, 2),
+            "worst_sent_index": worst_sent_idx,
+            "worst_sent_gap": round(worst_sent_gap, 2),
+            "kanji_repeat_pct": style["kanji_repeat_pct"],
+        },
+        "prescription": " ".join(rx_parts[:3]),
+    }
 
 
 def edit_distance(a: str, b: str) -> int:
@@ -165,7 +345,8 @@ def edit_distance(a: str, b: str) -> int:
 
 
 def short_quote(s: str) -> str:
-    return f"「{s}」" if len(s) <= 12 else f"「{s[:5]}…{s[-5:]}」"
+    s_clean = s.replace("\n", "↵").strip()
+    return f"「{s_clean}」" if len(s_clean) <= 12 else f"「{s_clean[:5]}…{s_clean[-5:]}」"
 
 
 def analyze_style(text: str, pt: float):
@@ -176,6 +357,15 @@ def analyze_style(text: str, pt: float):
     commas = t.count("、")
     ha_comma = len(re.findall(r"は、", t))
     parens = len(re.findall(r"（[^）]{1,60}）|\([^)]{1,60}\)", t))
+
+    # 2〜6字漢字熟語の再出現率（類語言い換え過多の検出）
+    compounds = re.findall(r"[一-龥]{2,6}", t)
+    comp_counts = collections.Counter(compounds)
+    uniq_comp = len(comp_counts)
+    rep_comp = sum(1 for c, v in comp_counts.items() if v >= 2)
+    kanji_repeat_pct = round(rep_comp * 100.0 / uniq_comp, 1) if uniq_comp >= 1 else 0.0
+    kanji_repeat_low = uniq_comp >= 8 and kanji_repeat_pct < 9.5
+    kanji_low = n >= 130 and kanji_pct <= 22
 
     raw_sents = [s.strip() for s in re.split(r"[。！？!?\n]+", t) if len(s.strip()) >= 3]
     sents = [len(s) for s in raw_sents]
@@ -197,7 +387,7 @@ def analyze_style(text: str, pt: float):
             if not stiff_idx and sja >= 28 and sp >= 38 and len(re.findall(r"[一-龥]{2,}", s)) >= 6:
                 stiff_idx = idx
     kanji_spike = stiff_idx > 0 and len(sent_k) >= 2 and (max(sent_k) - min(sent_k)) >= 18
-    kanji_high = kanji_pct >= 35 or kanji_spike
+    kanji_high = kanji_pct >= 36 or kanji_spike
 
     polite, casual = 0, 0
     for s in raw_sents:
@@ -220,8 +410,9 @@ def analyze_style(text: str, pt: float):
     for label, rx in AI_BUCKETS:
         hits = []
         for m in rx.finditer(t):
-            if m.group(0) not in hits:
-                hits.append(m.group(0))
+            val = m.group(0).strip()
+            if val and val not in hits:
+                hits.append(val)
         if hits:
             if label == "主題・枠組み":
                 has_topic_lex = True
@@ -233,8 +424,8 @@ def analyze_style(text: str, pt: float):
     elif not has_topic_lex and not is_clear and commas >= 6 and (commas * 100 / max(n, 1)) >= 3.2:
         issues.append(f"読点の区切りが多い（{commas}個）")
 
-    if not is_clear and parens >= 2 and (parens * 1000 / max(n, 1)) >= 4.0:
-        issues.append(f"丸括弧の補足が多い（{parens}箇所）")
+    if not is_clear and parens >= 1 and (parens >= 2 or n <= 400):
+        issues.append(f"丸括弧の補足（{parens}箇所→地の文へ溶かすと改善）")
 
     bullet_lines = len(re.findall(r"(?m)^\s*(?:[-*+]|\d+\.)\s+", t))
     if not is_clear and bullet_lines >= 3:
@@ -252,8 +443,12 @@ def analyze_style(text: str, pt: float):
     claude_no = len(re.findall(r"(?<![こそあど])の[一-龥](?=[はがをでにもとへや、。])", t))
     if (t.count("の") * 100 / ja_len) >= 6.8 and claude_no >= 3 and not is_clear:
         issues.append("助詞「の」の連続")
-    if kanji_high and not is_clear:
-        issues.append(f"{stiff_idx}文目だけ漢語が硬い" if kanji_spike and kanji_pct < 35 else f"漢字が多く硬め（{kanji_pct}%）")
+    if kanji_low and not is_clear:
+        issues.append(f"ひらがなに開きすぎ（漢字{kanji_pct}%→通常の漢字に戻すと改善）")
+    elif kanji_high and not is_clear:
+        issues.append(f"{stiff_idx}文目だけ漢語が硬い" if kanji_spike and kanji_pct < 36 else f"漢字が多く硬め（{kanji_pct}%）")
+    if kanji_repeat_low and not is_clear:
+        issues.append(f"中心語の言い換え過多（漢字熟語の反復率 {kanji_repeat_pct}%→同じ語を繰り返すと改善）")
     if comma_strip:
         issues.append("読点が0個（不自然）")
 
@@ -265,6 +460,9 @@ def analyze_style(text: str, pt: float):
         "ha_commas": ha_comma,
         "parens": parens,
         "kanji_pct": kanji_pct,
+        "kanji_repeat_pct": kanji_repeat_pct,
+        "kanji_low": kanji_low,
+        "kanji_repeat_low": kanji_repeat_low,
         "issues": issues,
         "short_warning": n < MIN_LEN,
     }
@@ -290,7 +488,7 @@ def analyze_sentence_impacts(tok, sess, text: str, base_logit: float, max_sents:
         rest = "".join(p for j, p in enumerate(parts) if j != idx)
         if len(rest) < 25:
             continue
-        _, lg_wo, _, _ = score_text(tok, sess, rest)
+        _, lg_wo, _, _, _ = score_text(tok, sess, rest)
         d_lg = round(lg_wo - base_logit, 2)
         impacts.append({
             "index": idx + 1,
@@ -302,7 +500,7 @@ def analyze_sentence_impacts(tok, sess, text: str, base_logit: float, max_sents:
 
 
 def main():
-    ap = argparse.ArgumentParser(description="Setsuna AI赤ペン CLI (v1.3.0)")
+    ap = argparse.ArgumentParser(description="Setsuna AI赤ペン CLI (v1.4.0)")
     ap.add_argument("--text", help="採点する文章")
     ap.add_argument("--file", help="採点するテキストファイル")
     ap.add_argument("--orig-text", help="比較元の文章（意味一致率・変更率を算出）")
@@ -327,20 +525,24 @@ def main():
         sys.exit(1)
 
     tok, sess = load_artifacts(args.repo, args.model_dir)
-    pt, mean_logit, sem, chunk_reports = score_text(tok, sess, eval_target)
+    pt, mean_logit, sem, chunk_reports, raw_info = score_text(tok, sess, eval_target)
     style = analyze_style(eval_target, pt)
     smooth_score = round(100.0 / (1.0 + math.exp(-mean_logit / 3.5)), 1)
+    diagnosis = build_neural_diagnosis(tok, sess, eval_target, pt, mean_logit, style, raw_info)
 
     worst_chunk = min(chunk_reports, key=lambda c: c["logit"]) if chunk_reports else None
 
+    public_style = {k: v for k, v in style.items() if k not in ("kanji_low", "kanji_repeat_low")}
     result = {
         "score": pt,
         "smooth_score": smooth_score,
         "mean_logit": mean_logit,
         "cleared": pt >= CLEAR_PT and style["chars"] >= MIN_LEN and not (style["chars"] >= 115 and style["commas"] == 0),
         "masked_quotes": args.mask_quotes,
-        **style,
+        **public_style,
     }
+    if diagnosis is not None:
+        result["diagnosis"] = diagnosis
     if worst_chunk is not None and worst_chunk.get("top_ai_tokens"):
         result["top_ai_tokens"] = worst_chunk["top_ai_tokens"]
     if args.mask_quotes:
@@ -364,7 +566,7 @@ def main():
     if args.orig_text is not None or args.orig is not None:
         orig_raw = read_input(args.orig_text, args.orig)
         orig_eval = strip_cited_markdown(orig_raw) if args.mask_quotes else orig_raw
-        orig_pt, orig_logit, orig_sem, _ = score_text(tok, sess, orig_eval)
+        orig_pt, orig_logit, orig_sem, _, _ = score_text(tok, sess, orig_eval)
         sim = round(float(np.dot(orig_sem, sem)) * 100) if (orig_sem is not None and sem is not None) else None
         dist = edit_distance(orig_eval, eval_target)
         edit_pct = round(100 * dist / max(len(orig_eval), 1))
@@ -382,11 +584,26 @@ def main():
     else:
         status = "クリア（人間寄り）" if result["cleared"] else ("人間寄り" if pt >= CLEAR_PT else "AI寄り")
         mask_note = f"・マスク前{len(raw_text)}字" if args.mask_quotes else ""
-        print(f"スコア: {pt}点 [{status}] (smooth={smooth_score}, logit={mean_logit:+.2f})（{style['chars']}字{mask_note}・{style['sentences']}文・読点{style['commas']}個・漢字{style['kanji_pct']}%）")
+        print(f"スコア: {pt}点 [{status}] (smooth={smooth_score}, logit={mean_logit:+.2f})（{style['chars']}字{mask_note}・{style['sentences']}文・読点{style['commas']}個・漢字{style['kanji_pct']}%・熟語反復{style['kanji_repeat_pct']}%）")
         if "orig_score" in result:
             print(f"比較: {result['orig_score']}点 → {pt}点（{result['delta']:+.1f}点, logit {result['delta_logit']:+.2f}） / 意味の一致: {result['semantic_similarity']}% / 変更率: {result['edit_ratio']}%")
         if style["short_warning"]:
             print("注意: 110字未満のため点数が安定しないことがあります。")
+        if diagnosis is not None:
+            ax = diagnosis["axes"]
+            ps = diagnosis["positions"]
+            fl = diagnosis["flow"]
+            cv_note = f" / 意味歩幅CV={fl['sem_step_cv']}" if fl["sem_step_cv"] is not None else ""
+            print(
+                f"内部回路診断 [{diagnosis['failure_mode']} / 最弱軸={diagnosis['primary_bottleneck']}]: "
+                f"表記L00={ax['notation_vocab_l00']:+.2f}, 言い回し={ax['local_phrasing_dla']:+.2f}, "
+                f"段落大域={ax['global_rhythm_dla']:+.2f}, 談話SLOT={ax['discourse_slot_delta']:+.2f}"
+            )
+            print(
+                f"位置・流れ: 冒頭={ps['opening_logit']:+.2f} / 中盤={ps['middle_logit']:+.2f} / 結び={ps['closing_logit']:+.2f} "
+                f"| 文順ord={fl['order_prob']:.2f}({fl['order_state']}){cv_note}"
+            )
+            print(f"処方箋: {diagnosis['prescription']}")
         if result.get("top_ai_tokens"):
             print(f"AI寄与上位トークン: {' / '.join(result['top_ai_tokens'][:6])}")
         if sent_impacts:
