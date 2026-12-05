@@ -8,7 +8,7 @@
 #   "numpy>=1.26.0",
 # ]
 # ///
-"""Setsuna AI赤ペン CLI (v1.4.0) — 日本語AI判定（0〜100点）・意味の一致率・内部回路4軸＆意味軌跡診断。"""
+"""Setsuna AI赤ペン CLI (v1.5.0) — 日本語AI判定（0〜100点）・意味の一致率・内部回路4軸＆言語学診断。"""
 
 import argparse
 import collections
@@ -29,9 +29,11 @@ CLEAR_PT = 80.0
 MIN_LEN = 110
 
 AI_BUCKETS = [
-    ("主題・枠組み", re.compile(r"(?:こと|もの|の|点|習慣|存在|日々|時間)は、|というのは、|[一-龥]{2}においては?、|においては?、|のは、[^。]{2,34}(?:です|ます)[^ぁ-ゖ]")),
+    ("主題・枠組み", re.compile(r"(?:こと|もの|の|点|習慣|存在|日々|時間)は、|というのは、|[一-龥]{2}においては?、|においては?、|のは、?[^。]{2,34}(?:です|ます|だ|である)[。！？]")),
     ("強調・対比", re.compile(r"単なる(?!.*ということ)[^。、]{1,14}(?:にとどまらず|の枠を超え|の域を超え)|ではなく、|だけでなく、|である反面、|特筆すべきは?|にほかなりません|を物語っています|正体として浮かび上がる|絶妙なハーモニー|感動体験|必見の一作")),
     ("案内板・予告", re.compile(r"(?:続く|ここからの|後半の)第\d+章|本稿では[^。]{0,30}(?:解説し|見ていき|たどって)|この記事では[^。]{0,30}解説し|土台になっているのが|特徴が(?:もう)?[0-9０-９一二三四五]+つあり")),
+    ("英語的スル型・無生物他動", re.compile(r"を可能に(?:す|し|でき)|をもたら(?:す|し)|を引き起こ(?:す|し)|(?:影響|効果|変化|印象|機会|価値)を与え|を実現(?:す|し)|を高め(?:る|て|ます)|を向上させ")),
+    ("要約指示詞・接続ロック", re.compile(r"(?:こうした|このような|これらの)[一-龥ァ-ヶ]{2,6}|一方で、[^。]{0,40}(?:もあり|があ|も存在)|ため、[^。]{0,40}(?:必要があ|べき|重要)|ことで、[^。]{0,40}(?:でき|され|られ)")),
     ("硬いつなぎ", re.compile(r"(?:また|さらに|あわせて|一方で|なお|まずは|引き続き)、|[一-龥]{2}(?:し|始め|見直し|徹底し|重ね|活かし|共感し)、")),
     ("作られた口語", re.compile(r"。でも[、 ]?(?=[ぁ-ゖ一-龥ァ-ヺ])|(?:^|\n)あと[、 ]|。あと[、 ]|んだよね。|じゃん。|のよ。|でしょ。|なんですよね。|ちゃいますね。|(?:^|\n)(?:ところで|そういえば)、")),
     ("AI口ぐせ", re.compile(r"正直、|思わず少し|思わず|気がします。|のかもしれません。|前の版|次の順|次の段|控えの印|画面の頭|検索の欄|領収の束|案内の紙|画面の端に|次のような|しておきましょう|しておきます|作ってくれます|変更していません|変えていません")),
@@ -78,8 +80,9 @@ def analyze_headings(tok: Tokenizer, sess: ort.InferenceSession, clean_text: str
 
 
 def strip_cited_markdown(md: str) -> str:
-    """Mask fenced code/Mermaid blocks, Markdown tables, images, blockquotes, horizontal rules, and inline `...` citations."""
-    s = re.sub(r"```.*?```", "", md, flags=re.S)
+    """Mask YAML frontmatter, fenced code/Mermaid blocks, Markdown tables, images, blockquotes, horizontal rules, and inline `...` citations."""
+    s = re.sub(r"\A---\r?\n.*?\r?\n---\s*(?:\r?\n)?", "", md, flags=re.S)
+    s = re.sub(r"```.*?```", "", s, flags=re.S)
     lines = []
     for line in s.splitlines():
         ls = line.strip()
@@ -449,6 +452,61 @@ def analyze_style(text: str, pt: float):
         issues.append(f"{stiff_idx}文目だけ漢語が硬い" if kanji_spike and kanji_pct < 36 else f"漢字が多く硬め（{kanji_pct}%）")
     if kanji_repeat_low and not is_clear:
         issues.append(f"中心語の言い換え過多（漢字熟語の反復率 {kanji_repeat_pct}%→同じ語を繰り返すと改善）")
+
+    # 言語学10レジスター分析に基づく追加診断（明治翻訳語・文頭接続過多・隣接文語彙反復・結び助動詞集中）
+    teki_cnt = len(re.findall(r"[一-龥]{2,}的(?:な|に|だ|です|で)", t))
+    if not is_clear and teki_cnt >= 3 and (teki_cnt * 1000 / max(n, 1)) >= 4.0:
+        issues.append(f"翻訳語「〜的」が多い（{teki_cnt}回→和語や具体描写へ戻すと改善）")
+
+    init_conj = sum(
+        1 for s in raw_sents
+        if re.match(r"^(?:また、|さらに、|加えて、|しかし、|一方で、|そのため、|したがって、|このように、|つまり、|要するに、|なお、)", s)
+    )
+    adj_ov_vals = []
+    prev_cw = None
+    for s in raw_sents:
+        cw = set(re.findall(r"[一-龥]{2,}|[ァ-ヶー]{3,}", s))
+        if prev_cw and cw:
+            adj_ov_vals.append(len(prev_cw & cw) / min(len(prev_cw), len(cw)))
+        prev_cw = cw
+    adj_lex_overlap_pct = round(sum(adj_ov_vals) * 100.0 / len(adj_ov_vals), 1) if adj_ov_vals else 0.0
+    if not is_clear and len(raw_sents) >= 5 and init_conj >= 2 and (init_conj / len(raw_sents)) >= 0.20:
+        issues.append(f"文頭接続詞が多い（{init_conj}/{len(raw_sents)}文・隣接語彙反復{adj_lex_overlap_pct}%→接続詞を削り前文の語彙反復で繋ぐと改善）")
+
+    if not is_clear and n >= 250:
+        head20 = t[: int(n * 0.2)]
+        tail20 = t[int(n * 0.8) :]
+        arc_rx = re.compile(r"ましょう|かもしれ(?:ない|ません)|はず(?:だ|です)|だろう|でしょう|てい(?:く|きます)")
+        if not arc_rx.search(head20) and len(arc_rx.findall(tail20)) >= 2:
+            issues.append("結び20%への助動詞集中（ましょう/かもしれない/だろう等の定型アーク→具体事実で閉じる）")
+
+    # 深層アブレーションに基づく3指標（情報密度UID均一化・言い切り短文欠如・均一段落ブロック）
+    info_counts = [len(re.findall(r"[一-龥]{2,}|[ァ-ヶー]{3,}|[0-9０-９]+", s)) for s in raw_sents]
+    info_cv = None
+    if len(info_counts) >= 5:
+        im = sum(info_counts) / len(info_counts)
+        if im >= 1.5:
+            isd = math.sqrt(sum((x - im) ** 2 for x in info_counts) / len(info_counts))
+            info_cv = round(isd / im, 3)
+            if not is_clear and info_cv < 0.45:
+                issues.append(f"文ごとの情報量が均一（UID化 CV {info_cv:.2f}→重い具体文と短い言い切り文の落差をつけると改善）")
+
+    two_beat_rx = re.compile(r"(?:ので|から|ため|せいで|せいか|ことで|ものの|けれど|けど|だが|ですが|のに)")
+    short_cut_cnt = sum(1 for s in raw_sents if len(s) <= 22 and not two_beat_rx.search(s))
+    if not is_clear and len(raw_sents) >= 6 and short_cut_cnt == 0:
+        issues.append(f"理由なしの言い切り短文が0個（全{len(raw_sents)}文→理由を省いて20字以内で言い切る文を混ぜると改善）")
+
+    paras = [p.strip() for p in re.split(r"\n+", t) if len(p.strip()) >= 8]
+    para_cv = None
+    if not is_clear and len(paras) >= 3:
+        plens = [len(p) for p in paras]
+        pm = sum(plens) / len(plens)
+        if pm > 0:
+            para_cv = round(math.sqrt(sum((x - pm) ** 2 for x in plens) / len(plens)) / pm, 3)
+            one_sent_p = sum(1 for p in paras if len([x for x in re.split(r"[。！？!?]", p) if len(x.strip()) >= 4]) <= 1)
+            if one_sent_p == 0 and para_cv < 0.25:
+                issues.append(f"段落ボリュームが均一（{len(paras)}段落すべて複文・CV {para_cv:.2f}→1文だけの短い段落を混ぜると改善）")
+
     if comma_strip:
         issues.append("読点が0個（不自然）")
 
@@ -461,6 +519,10 @@ def analyze_style(text: str, pt: float):
         "parens": parens,
         "kanji_pct": kanji_pct,
         "kanji_repeat_pct": kanji_repeat_pct,
+        "adj_lex_overlap_pct": adj_lex_overlap_pct,
+        "info_density_cv": info_cv,
+        "short_cut_sents": short_cut_cnt,
+        "para_len_cv": para_cv,
         "kanji_low": kanji_low,
         "kanji_repeat_low": kanji_repeat_low,
         "issues": issues,
@@ -500,7 +562,7 @@ def analyze_sentence_impacts(tok, sess, text: str, base_logit: float, max_sents:
 
 
 def main():
-    ap = argparse.ArgumentParser(description="Setsuna AI赤ペン CLI (v1.4.0)")
+    ap = argparse.ArgumentParser(description="Setsuna AI赤ペン CLI (v1.5.0)")
     ap.add_argument("--text", help="採点する文章")
     ap.add_argument("--file", help="採点するテキストファイル")
     ap.add_argument("--orig-text", help="比較元の文章（意味一致率・変更率を算出）")
